@@ -174,6 +174,22 @@ impl RocksDbStorage {
         db_opts.create_if_missing(true);
         db_opts.create_missing_column_families(true);
 
+        // Descriptor budget. RocksDB's default (`max_open_files = -1`) opens
+        // every live table and never closes it; running out of descriptors
+        // mid-open orphans `.sst` files on every attempt. See `fd_limit`.
+        let fd_limit = crate::fd_limit::raise_fd_limit();
+        let max_open_files = crate::fd_limit::max_open_files_for(fd_limit);
+        db_opts.set_max_open_files(max_open_files);
+        tracing::info!(
+            task = "storage",
+            ?fd_limit,
+            max_open_files,
+            "opening RocksDB"
+        );
+        // RocksDB starts a new info LOG on every open and keeps 1 000 of them
+        // by default. Pruned after a successful open.
+        db_opts.set_keep_log_file_num(10);
+
         // Multi-volume sharding (audit Fix #1): the primary path passed
         // here is the structural home (MANIFEST, CURRENT, OPTIONS, LOG,
         // WAL) by virtue of being handed to `DB::open`. It is NOT

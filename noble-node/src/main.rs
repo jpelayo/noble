@@ -545,15 +545,15 @@ async fn run_with_rocksdb(config: &config::NodeConfig, trace_handle: Arc<TraceHa
     if reconcile_mode != config::ReconcileMode::Off {
         // Audit Fix #4: discovery must hash discovered SSTs so the
         // move-detection in `decide()` can verify identity (size +
-        // hash match) rather than just filename. Hashing N SSTs at
-        // boot is O(total bytes / SSD bandwidth) — a few seconds for
-        // a multi-TB archive node, paid once per startup as the cost
-        // of safe RocksDB repair.
+        // hash match) rather than just filename. Hashing reads every
+        // SST in full, so it is done only when there is more than one
+        // tier: with a single directory nothing can have moved between
+        // tiers and the hashes would decide nothing.
         let report = match noble_storage::discover_shards(
             &config.storage.data_dir,
             &extras,
             None, // chain_id check happens AFTER open; pre-open we don't have it
-            /* with_hash */ true,
+            /* with_hash */ !extras.is_empty(),
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -612,46 +612,76 @@ async fn run_with_rocksdb(config: &config::NodeConfig, trace_handle: Arc<TraceHa
         enable_compression: config.storage.compression,
         db_paths: extras.clone(),
     };
-    match noble_storage::RocksDbStorage::open_with_config_and_repair(
-        &config.storage.data_dir,
-        &rocks_cfg,
-    ) {
-        Ok(storage) => match node::Node::init_with_storage(config, storage, encryption_password, extras.clone()) {
-            Ok(n) => {
-                tracing::info!("Node initialized — chain height: {}", n.chain_height());
 
-                // Run initial integrity check on recent blocks
-                let report = n.verify_recent_blocks(100);
-                if report.is_clean() {
-                    tracing::info!(
-                        "Integrity check passed ({} blocks verified)",
-                        report.heights_checked
-                    );
-                } else {
-                    tracing::warn!(
-                        "Integrity issues found: {} findings, first at height {:?}",
-                        report.findings.len(),
-                        report.first_corrupt_height
-                    );
+    // A failed open can leave orphan SSTs behind, which RocksDB only deletes
+    // after a successful one. Exiting under a service manager means an
+    // immediate relaunch and another failed open, without end. So as a service
+    // we stay up and retry with a growing delay; from a terminal we fail at
+    // once so the operator sees why.
+    let mut failed_opens: u32 = 0;
+    let storage = loop {
+        match noble_storage::RocksDbStorage::open_with_config_and_repair(
+            &config.storage.data_dir,
+            &rocks_cfg,
+        ) {
+            Ok(storage) => {
+                if failed_opens > 0 {
+                    tracing::info!("Storage opened after {failed_opens} failed attempt(s)");
                 }
-
-                let metrics = init_metrics(config);
-                if let Err(e) = n.run(config, Some(trace_handle), metrics, config_path).await {
-                    tracing::error!("Node exited with error: {e}");
-                    eprintln!("FATAL: Node exited with error: {e}");
-                    return 1;
-                }
-                0
+                break storage;
             }
             Err(e) => {
-                tracing::error!("Failed to initialize node: {e}");
-                eprintln!("FATAL: Failed to initialize node: {e}");
-                1
+                use std::io::IsTerminal;
+                tracing::error!("Failed to open storage: {e}");
+                if std::io::stdin().is_terminal() {
+                    eprintln!("FATAL: Failed to open storage: {e}");
+                    return 1;
+                }
+                let delay = startup::open_retry_delay(failed_opens);
+                failed_opens = failed_opens.saturating_add(1);
+                tracing::warn!(
+                    "Retrying storage open in {} s (failed attempts: {failed_opens})",
+                    delay.as_secs()
+                );
+                eprintln!(
+                    "Failed to open storage: {e}. Retrying in {} s",
+                    delay.as_secs()
+                );
+                tokio::time::sleep(delay).await;
             }
-        },
+        }
+    };
+
+    match node::Node::init_with_storage(config, storage, encryption_password, extras.clone()) {
+        Ok(n) => {
+            tracing::info!("Node initialized — chain height: {}", n.chain_height());
+
+            // Run initial integrity check on recent blocks
+            let report = n.verify_recent_blocks(100);
+            if report.is_clean() {
+                tracing::info!(
+                    "Integrity check passed ({} blocks verified)",
+                    report.heights_checked
+                );
+            } else {
+                tracing::warn!(
+                    "Integrity issues found: {} findings, first at height {:?}",
+                    report.findings.len(),
+                    report.first_corrupt_height
+                );
+            }
+
+            let metrics = init_metrics(config);
+            if let Err(e) = n.run(config, Some(trace_handle), metrics, config_path).await {
+                tracing::error!("Node exited with error: {e}");
+                eprintln!("FATAL: Node exited with error: {e}");
+                return 1;
+            }
+            0
+        }
         Err(e) => {
-            tracing::error!("Failed to open storage: {e}");
-            eprintln!("FATAL: Failed to open storage: {e}");
+            tracing::error!("Failed to initialize node: {e}");
+            eprintln!("FATAL: Failed to initialize node: {e}");
             1
         }
     }

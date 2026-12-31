@@ -18,12 +18,23 @@
 //!    rather than waiting for RocksDB to overflow a small disk.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use noble_storage::{DiscoveryReport, ReconcileDecision};
 
 use crate::config::StorageConfig;
 #[cfg(test)]
 use crate::config::ExtraDataDir;
+
+/// Delay before retrying a failed storage open: 5 s, doubling after each
+/// failure, capped at 10 minutes. `failed_before` is the number of failures
+/// before the one just seen.
+pub fn open_retry_delay(failed_before: u32) -> Duration {
+    const BASE_SECS: u64 = 5;
+    const MAX_SECS: u64 = 600;
+    let factor = 1u64.checked_shl(failed_before).unwrap_or(u64::MAX);
+    Duration::from_secs(BASE_SECS.saturating_mul(factor).min(MAX_SECS))
+}
 
 /// Compute the `(path, target_bytes)` list to feed into
 /// `noble_storage::RocksDbConfig::db_paths`. Empty config →
@@ -238,6 +249,16 @@ fn format_bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_retry_delay_doubles_and_caps() {
+        let secs: Vec<u64> = (0..9).map(|n| open_retry_delay(n).as_secs()).collect();
+        assert_eq!(secs, [5, 10, 20, 40, 80, 160, 320, 600, 600]);
+        // No overflow however long the outage lasts.
+        for n in [62, 63, 64, u32::MAX] {
+            assert_eq!(open_retry_delay(n).as_secs(), 600);
+        }
+    }
 
     #[test]
     fn compute_db_paths_empty() {

@@ -6,6 +6,7 @@
 pub mod catalog;
 pub mod commit_validation;
 pub mod error;
+pub mod fd_limit;
 pub mod integrity;
 pub mod introspect;
 pub mod memory;
